@@ -48,19 +48,117 @@ function clearBindPopupTimer() {
   }
 }
 
-async function handleBindMessage(event) {
-  if (event.origin !== window.location.origin) return
-  if (event.data?.type !== 'oidcauth_bind_callback') return
-  bindMessageReceived = true
+const CALLBACK_CHANNEL_NAME = 'moviepilot-oidcauth'
+const CALLBACK_STORAGE_KEY = 'moviepilot-oidcauth:last-payload'
+
+let bindNonce = ''
+let bindResultChannel = null
+let bindResultPollCount = 0
+
+/** 生成绑定回调结果的一次性标识（服务端按此缓存结果供轮询）。 */
+function createBindNonce() {
+  if (typeof window.crypto?.randomUUID === 'function') {
+    return window.crypto.randomUUID()
+  }
+  return `${Date.now()}-${Math.random().toString(16).slice(2)}`
+}
+
+/** 注销绑定回调的全部监听通道。 */
+function stopBindListening() {
   window.removeEventListener('message', handleBindMessage)
+  window.removeEventListener('storage', handleBindStorage)
+  if (bindResultChannel) {
+    try {
+      bindResultChannel.close()
+    } catch (_) {
+      // 忽略关闭异常
+    }
+    bindResultChannel = null
+  }
+}
+
+/** 注册绑定回调的监听通道：postMessage / BroadcastChannel / localStorage。 */
+function startBindListening() {
+  window.addEventListener('message', handleBindMessage)
+  window.addEventListener('storage', handleBindStorage)
+  try {
+    bindResultChannel =
+      typeof BroadcastChannel === 'function'
+        ? new BroadcastChannel(CALLBACK_CHANNEL_NAME)
+        : null
+    if (bindResultChannel) {
+      bindResultChannel.onmessage = event => handleBindPayload(event.data)
+    }
+  } catch (_) {
+    bindResultChannel = null
+  }
+}
+
+/** 读取回调页写入 localStorage 的兜底载荷。 */
+function readStoredBindPayload() {
+  try {
+    const raw = window.localStorage.getItem(CALLBACK_STORAGE_KEY)
+    if (!raw) return false
+    const payload = JSON.parse(raw)
+    if (payload?.type !== 'oidcauth_bind_callback') return false
+    return handleBindPayload(payload)
+  } catch (_) {
+    return false
+  }
+}
+
+/** 轮询服务端缓存的绑定回调结果，拿到真实成功/失败原因。 */
+async function fetchBindResult() {
+  if (!bindNonce) return false
+  try {
+    const response = await props.api.get(
+      `${pluginBase.value}/bind-result?nonce=${encodeURIComponent(bindNonce)}`,
+    )
+    const result = unwrap(response)
+    if (result?.status !== 'done') return false
+    return handleBindPayload({
+      type: 'oidcauth_bind_callback',
+      success: result.success,
+      error: result.error,
+      message: result.message,
+      data: result.data,
+    })
+  } catch (_) {
+    return false
+  }
+}
+
+/** 处理一次绑定回调载荷（postMessage / 广播 / localStorage / 轮询共用入口）。 */
+async function handleBindPayload(payload) {
+  if (bindMessageReceived) return false
+  if (!payload || payload.type !== 'oidcauth_bind_callback') return false
+  const nonce = payload.data?.nonce
+  if (bindNonce && nonce && nonce !== bindNonce) return false
+  bindMessageReceived = true
   clearBindPopupTimer()
+  stopBindListening()
   binding.value = false
-  if (event.data.success) {
+  if (payload.success) {
     await loadStatus()
     bindSuccessMessage.value = 'OIDC 账号已绑定'
     bindErrorMessage.value = ''
   } else {
-    bindErrorMessage.value = event.data?.message || '绑定失败'
+    bindErrorMessage.value = payload.message || payload.error || '绑定失败'
+  }
+  return true
+}
+
+function handleBindMessage(event) {
+  if (event.origin !== window.location.origin) return
+  handleBindPayload(event.data)
+}
+
+function handleBindStorage(event) {
+  if (event.key !== CALLBACK_STORAGE_KEY || !event.newValue) return
+  try {
+    handleBindPayload(JSON.parse(event.newValue))
+  } catch (_) {
+    // 忽略脏数据
   }
 }
 
@@ -70,64 +168,59 @@ async function bindAccount() {
   bindSuccessMessage.value = ''
   bindMessageReceived = false
   bindPollingLock = false
+  bindNonce = createBindNonce()
+  bindResultPollCount = 0
   try {
-    const response = await props.api.post(`${pluginBase.value}/bind/start`, {})
+    const response = await props.api.post(
+      `${pluginBase.value}/bind/start?nonce=${encodeURIComponent(bindNonce)}`,
+      {},
+    )
     const authorizeUrl = response?.data?.authorize_url
     if (!response?.success || !authorizeUrl) {
       throw new Error(response?.message || '无法发起绑定')
     }
-    window.addEventListener('message', handleBindMessage)
+    startBindListening()
     const popup = window.open(authorizeUrl, 'moviepilot_oidc_bind', 'width=600,height=720,left=200,top=80')
     if (!popup) {
-      window.removeEventListener('message', handleBindMessage)
+      stopBindListening()
       throw new Error('浏览器阻止了认证弹窗')
     }
     bindPopupTimer = setInterval(async () => {
-      // 防止上一次轮询还未完成
-      if (bindPollingLock) return
+      if (bindPollingLock || bindMessageReceived) return
       bindPollingLock = true
       try {
-        // 弹窗未关闭时，偷偷检查绑定状态（PostMessage 可能因 opener 丢失而失效）
-        if (!popup.closed && !bindMessageReceived) {
+        // 1) 优先取服务端缓存的真实回调结果（失败原因/成功）
+        if (await fetchBindResult()) return
+        // 2) 再读回调页写入本地存储的载荷
+        if (readStoredBindPayload()) return
+        // 3) 弹窗未关闭时轮询绑定状态，绑定生效则提前结束
+        if (!popup.closed) {
           await loadStatus()
           if (isBound.value) {
-            // 绑定已生效，关闭弹窗并标记成功
             bindMessageReceived = true
             clearBindPopupTimer()
-            window.removeEventListener('message', handleBindMessage)
+            stopBindListening()
             binding.value = false
             bindSuccessMessage.value = 'OIDC 账号已绑定'
             bindErrorMessage.value = ''
             try { popup.close() } catch (_) { /* 忽略跨域关闭错误 */ }
-            return
           }
           return
         }
-        if (!popup.closed) return
-        // 弹窗已关闭
+        // 4) 弹窗已关闭：给服务端结果一点落库时间，再重试若干次
+        bindResultPollCount += 1
+        if (bindResultPollCount < 6) return
         clearBindPopupTimer()
-        window.removeEventListener('message', handleBindMessage)
-        if (!binding.value) return
+        stopBindListening()
         binding.value = false
         if (bindMessageReceived) return
-        // postMessage 丢失，重试轮询状态（最多 6 次，每次间隔 1.5 秒）
-        for (let attempt = 0; attempt < 6; attempt++) {
-          await loadStatus()
-          if (isBound.value) {
-            bindSuccessMessage.value = 'OIDC 账号已绑定'
-            bindErrorMessage.value = ''
-            return
-          }
-          if (attempt < 5) {
-            await new Promise(r => setTimeout(r, 1500))
-          }
-        }
-        bindErrorMessage.value = '绑定失败：未检测到绑定状态，请重试'
+        bindErrorMessage.value = '认证窗口已关闭，未收到绑定结果，请重试'
       } finally {
         bindPollingLock = false
       }
     }, 1000)
   } catch (error) {
+    stopBindListening()
     binding.value = false
     bindErrorMessage.value = error?.message || '绑定失败'
   }

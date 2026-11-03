@@ -1,6 +1,26 @@
-# OidcAuth 更新日志
+#  OidcAuth 更新日志
+
+## v0.3.7
+
+### 新增
+
+- **主题实时跟随系统/宿主**：OIDC 认证全页组件改为读取宿主根节点投影的 `data-glass-color-scheme` / `data-theme` / `data-theme-preference`，并通过 MutationObserver + `prefers-color-scheme` 监听实时响应；系统或宿主切换浅色/深色时页面立即切换，无需刷新。深色下保持原有主题。
+- **文字与图标同步切换**：标题、描述、步骤、标签、按钮、状态提示等文字颜色在浅色下统一为黑色、深色下统一为白色（填充彩色按钮/序号圆点上的文字仍为白色以保证对比度）；并额外提供一层不依赖 JS 类名的宿主属性 / 系统配色兜底样式，避免主题切换瞬间或判定延迟导致文字仍是旧配色。
+- **玻璃材质适配**：宿主启用玻璃效果（`data-theme=glass`）时，页面背景透明以透出宿主壁纸光学层，卡片、步骤、特性标签等使用宿主投影的 `--glass-*` 变量实现毛玻璃；账号图标等品牌元素保持原样式，不做玻璃化；关闭玻璃时保持原有实色主题。
+
+### 修复
+
+- **绑定失败显示真实原因**：绑定页在 `postMessage` 丢失时改为读取回调页写入的 `BroadcastChannel` / `localStorage` 载荷，并新增 `nonce` 轮询 `/bind-result` 兜底；「该 OIDC 账号已绑定其他用户」「绑定用户不存在或已禁用」「state 过期」等真实错误会直接展示，不再一律提示「窗口已关闭，请重试」。
+- **浅色主题修正**：原实现只识别 Vuetify 根类与 `data-theme` 的 `light/dark`，而宿主玻璃主题下该属性为 `glass/plain`，导致浅色从未生效；现统一从宿主配色属性解析，并补充浅色+玻璃组合样式。
+
+---
 
 ## v0.3.6
+
+> **来源**：
+> - GitHub Issue [#2](https://github.com/ui-beam-9/MoviePilot-Plugins/issues/2) — MoviePilot 3.0.0 下 OIDC 登录/绑定失败，回调抛 `'NoneType' object has no attribute 'execute'`，登录页弹 `[object Object]`。
+> - GitHub Issue [#3](https://github.com/ui-beam-9/MoviePilot-Plugins/issues/3) — 建议同步官方 V3 修复并发布更高版本，解除插件市场按最高版本合并导致的更新锁死。
+> - 上游根因与修复参考：[jxxghp/MoviePilot-Plugins#1207](https://github.com/jxxghp/MoviePilot-Plugins/issues/1207)。
 
 ### 修复
 

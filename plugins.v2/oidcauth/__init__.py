@@ -59,7 +59,7 @@ class OidcAuth(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/Oidcauth_A.png"
     # 插件版本，必须和 package.v2.json 中保持一致
-    plugin_version = "0.3.6"
+    plugin_version = "0.3.7"
     # 作者信息
     plugin_author = "ui-beam-9,jxxghp"
     author_url = "https://github.com/ui-beam-9"
@@ -79,7 +79,7 @@ class OidcAuth(_PluginBase):
         self._enabled = False
         self._config: Dict[str, Any] = {}
         self._states: Dict[str, Dict[str, Any]] = {}
-        self._login_results: Dict[str, Dict[str, Any]] = {}
+        self._callback_results: Dict[str, Dict[str, Any]] = {}
         self._state_lock = threading.RLock()
 
     def init_plugin(self, config: dict = None):
@@ -141,6 +141,13 @@ class OidcAuth(_PluginBase):
                 "endpoint": self.login_result,
                 "methods": ["GET"],
                 "summary": "查询 OIDC 登录回调结果",
+                "allow_anonymous": True,
+            },
+            {
+                "path": "/bind-result",
+                "endpoint": self.bind_result,
+                "methods": ["GET"],
+                "summary": "查询 OIDC 绑定回调结果",
                 "allow_anonymous": True,
             },
             {
@@ -248,7 +255,7 @@ class OidcAuth(_PluginBase):
         """
         with self._state_lock:
             self._states.clear()
-            self._login_results.clear()
+            self._callback_results.clear()
 
     def public_status(self) -> schemas.Response:
         """
@@ -301,49 +308,57 @@ class OidcAuth(_PluginBase):
         :param error_description: IdP 返回的错误描述
         :return: 回调 HTML
         """
-        if error:
-            return self._callback_html(False, "oidc_error", error_description or error)
-        if not code or not state:
-            return self._callback_html(
-                False, "oidc_invalid_callback", "OIDC 回调参数不完整"
-            )
-        state_data = self._pop_state(state)
-        if not state_data:
-            return self._callback_html(
-                False, "oidc_invalid_state", "OIDC state 无效或已过期"
-            )
-        action = state_data.get("action")
-        nonce = str(state_data.get("nonce") or "")
+        state_data = self._pop_state(state) if state else None
+        action = (state_data or {}).get("action")
+        nonce = str((state_data or {}).get("nonce") or "")
         event_type = "oidcauth_bind_callback" if action == "bind" else "oidcauth_callback"
+
+        def fail(error_code: str, message: str) -> HTMLResponse:
+            """记录失败结果并渲染错误回调页，供发起页轮询拿到真实原因。"""
+            self._store_callback_result(
+                nonce,
+                {
+                    "success": False,
+                    "error": error_code,
+                    "message": message,
+                    "data": {},
+                },
+            )
+            return self._callback_html(
+                False, error_code, message, event_type=event_type
+            )
+
+        if error:
+            return fail("oidc_error", error_description or error)
+        if not code or not state_data:
+            return fail(
+                "oidc_invalid_callback", "OIDC 回调参数不完整或 state 已过期"
+            )
         try:
             redirect_uri = self._callback_url(request)
             token_data = await self._exchange_code(code=code, redirect_uri=redirect_uri)
             userinfo = await self._fetch_userinfo(token_data)
             sub = str(userinfo.get("sub") or "")
             if not sub:
-                return self._callback_html(
-                    False, "oidc_no_sub", "OIDC 用户信息缺少 sub", event_type=event_type
-                )
+                return fail("oidc_no_sub", "OIDC 用户信息缺少 sub")
             if action == "bind":
                 return self._handle_bind_callback(
-                    state_data=state_data, userinfo=userinfo, sub=sub
+                    state_data=state_data, userinfo=userinfo, sub=sub, nonce=nonce
                 )
             return self._handle_login_callback(
                 userinfo=userinfo, sub=sub, nonce=nonce
             )
         except Exception as err:
             logger.error(f"OIDC 回调处理失败: {err}", exc_info=True)
-            if action != "bind":
-                # 回调异常也写入登录结果，登录页轮询可拿到具体错误提示
-                self._store_login_result(
-                    nonce,
-                    {
-                        "success": False,
-                        "error": "oidc_error",
-                        "message": str(err),
-                        "data": {},
-                    },
-                )
+            self._store_callback_result(
+                nonce,
+                {
+                    "success": False,
+                    "error": "oidc_error",
+                    "message": str(err),
+                    "data": {},
+                },
+            )
             return self._callback_html(False, "oidc_error", str(err), event_type=event_type)
 
     def status(
@@ -431,19 +446,23 @@ class OidcAuth(_PluginBase):
     async def bind_start(
         self,
         request: Request,
+        nonce: Optional[str] = None,
         current_user: User = Depends(get_current_active_user),
     ) -> schemas.Response:
         """
         发起当前用户的 OIDC 绑定流程。
 
         :param request: 当前请求
+        :param nonce: 绑定页生成的一次性标识，用于回调结果轮询兜底
         :param current_user: 当前登录用户
         :return: 授权地址
         """
         self._ensure_login_ready()
         if self._get_user_binding(current_user.id):
             return schemas.Response(success=False, message="当前用户已绑定 OIDC 账号")
-        state = self._create_state(action="bind", user_id=current_user.id)
+        state = self._create_state(
+            action="bind", user_id=current_user.id, nonce=nonce or ""
+        )
         redirect_uri = self._callback_url(request)
         authorize_url = await self._build_authorize_url(
             redirect_uri=redirect_uri, state=state
@@ -641,7 +660,7 @@ class OidcAuth(_PluginBase):
             data: Optional[dict] = None,
         ) -> HTMLResponse:
             """记录登录结果并渲染回调 HTML。"""
-            self._store_login_result(
+            self._store_callback_result(
                 nonce,
                 {
                     "success": success,
@@ -673,47 +692,58 @@ class OidcAuth(_PluginBase):
         return finish(True, data={"ticket": ticket, "nonce": nonce})
 
     def _handle_bind_callback(
-        self, state_data: dict, userinfo: dict, sub: str
+        self, state_data: dict, userinfo: dict, sub: str, nonce: str = ""
     ) -> HTMLResponse:
         """
         处理 OIDC 绑定回调。
 
+        回调结果同样按前端 ``nonce`` 缓存一份，供绑定页在 postMessage 丢失时轮询兜底，
+        从而把「已绑定其他用户 / 用户不存在 / 已过期」等真实原因展示出来。
+
         :param state_data: state 中保存的绑定上下文
         :param userinfo: OIDC 用户信息
         :param sub: OIDC subject
+        :param nonce: 绑定页生成的一次性标识
         :return: 回调 HTML
         """
+        def finish(
+            success: bool,
+            error: Optional[str] = None,
+            message: Optional[str] = None,
+            data: Optional[dict] = None,
+        ) -> HTMLResponse:
+            """记录绑定结果并渲染回调 HTML。"""
+            self._store_callback_result(
+                nonce,
+                {
+                    "success": success,
+                    "error": error,
+                    "message": message,
+                    "data": data or {},
+                },
+            )
+            return self._callback_html(
+                success,
+                error,
+                message,
+                data=data,
+                event_type="oidcauth_bind_callback",
+            )
+
         user_id = state_data.get("user_id")
         user = self._get_user_by_id(user_id)
         if not user or not user.is_active:
-            return self._callback_html(
-                False,
-                "bind_user_invalid",
-                "绑定用户不存在或已禁用",
-                event_type="oidcauth_bind_callback",
-            )
+            return finish(False, "bind_user_invalid", "绑定用户不存在或已禁用")
         issuer = self._config.get("issuer") or ""
         existing = self.get_data(self._sub_key(issuer, sub))
         if existing and existing.get("user_id") != user.id:
-            return self._callback_html(
-                False,
-                "bind_conflict",
-                "该 OIDC 账号已绑定其他用户",
-                event_type="oidcauth_bind_callback",
-            )
+            return finish(False, "bind_conflict", "该 OIDC 账号已绑定其他用户")
         if self._get_user_binding(user.id):
-            return self._callback_html(
-                False,
-                "already_bound",
-                "当前用户已绑定 OIDC 账号",
-                event_type="oidcauth_bind_callback",
-            )
+            return finish(False, "already_bound", "当前用户已绑定 OIDC 账号")
         binding = self._binding_payload(user_id=user.id, userinfo=userinfo, sub=sub)
         self.save_data(self._user_key(user.id), binding)
         self.save_data(self._sub_key(issuer, sub), binding)
-        return self._callback_html(
-            True, data={"bound": True}, event_type="oidcauth_bind_callback"
-        )
+        return finish(True, data={"bound": True})
 
     def _auto_bind_by_username(self, userinfo: dict, sub: str) -> Optional[Any]:
         """
@@ -840,34 +870,49 @@ class OidcAuth(_PluginBase):
         for key in expired:
             self._states.pop(key, None)
 
-    def _store_login_result(self, nonce: str, payload: dict) -> None:
+    def _store_callback_result(self, nonce: str, payload: dict) -> None:
         """
-        按前端 nonce 缓存登录回调结果，供登录页轮询兜底。
+        按前端 nonce 缓存回调结果，供登录页/绑定页轮询兜底。
 
-        :param nonce: 登录页生成的一次性标识；为空表示前端不支持轮询，不缓存
+        :param nonce: 发起页生成的一次性标识；为空表示前端不支持轮询，不缓存
         :param payload: 回调结果（success/error/message/data）
         """
         if not nonce:
             return
         with self._state_lock:
-            self._cleanup_login_results()
-            self._login_results[str(nonce)] = {
+            self._cleanup_callback_results()
+            self._callback_results[str(nonce)] = {
                 **payload,
                 "created_at": time.time(),
             }
 
-    def _cleanup_login_results(self) -> None:
+    def _cleanup_callback_results(self) -> None:
         """
-        清理过期的登录结果，避免内存累积。
+        清理过期的回调结果，避免内存累积。
         """
         now = time.time()
         expired = [
             key
-            for key, value in self._login_results.items()
+            for key, value in self._callback_results.items()
             if now - float(value.get("created_at") or 0) > self._STATE_TTL_SECONDS
         ]
         for key in expired:
-            self._login_results.pop(key, None)
+            self._callback_results.pop(key, None)
+
+    def _get_callback_result(self, nonce: str) -> schemas.Response:
+        """
+        读取指定 nonce 的回调结果。
+
+        :param nonce: 发起页生成的一次性标识
+        :return: ``status=pending`` 表示回调尚未完成；``status=done`` 时附带结果
+        """
+        with self._state_lock:
+            self._cleanup_callback_results()
+            result = dict(self._callback_results.get(str(nonce)) or {})
+        if not result:
+            return schemas.Response(success=True, data={"status": "pending"})
+        result.pop("created_at", None)
+        return schemas.Response(success=True, data={"status": "done", **result})
 
     def login_result(self, nonce: str = "") -> schemas.Response:
         """
@@ -877,15 +922,21 @@ class OidcAuth(_PluginBase):
         无法完成登录（IdP 的 COOP 等策略会切断 window.opener）。
 
         :param nonce: 登录页生成的一次性标识
-        :return: ``status=pending`` 表示回调尚未完成；``status=done`` 时附带结果
+        :return: 回调结果；尚未完成时返回 pending
         """
-        with self._state_lock:
-            self._cleanup_login_results()
-            result = dict(self._login_results.get(str(nonce)) or {})
-        if not result:
-            return schemas.Response(success=True, data={"status": "pending"})
-        result.pop("created_at", None)
-        return schemas.Response(success=True, data={"status": "done", **result})
+        return self._get_callback_result(nonce)
+
+    def bind_result(self, nonce: str = "") -> schemas.Response:
+        """
+        查询指定 nonce 的 OIDC 绑定回调结果。
+
+        绑定页在 postMessage 丢失时按 nonce 轮询本接口，把真实失败原因
+        （已绑定其他用户、用户不存在、state 过期等）展示出来，而不是统一提示窗口关闭。
+
+        :param nonce: 绑定页生成的一次性标识
+        :return: 回调结果；尚未完成时返回 pending
+        """
+        return self._get_callback_result(nonce)
 
     def _callback_url(self, request: Request) -> str:
         """

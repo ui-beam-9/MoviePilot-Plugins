@@ -37,7 +37,7 @@ def _make_plugin(binding: dict | None = None):
         "use_proxy": False,
     }
     saved: dict = {}
-    plugin._login_results = {}
+    plugin._callback_results = {}
     plugin._state_lock = threading.RLock()
     plugin.get_data = lambda key: binding if str(key).startswith("binding:sub:") else None
     plugin.save_data = lambda key, value: saved.__setitem__(key, value)
@@ -45,9 +45,9 @@ def _make_plugin(binding: dict | None = None):
     return plugin, saved
 
 
-def test_plugin_version_is_0_3_6() -> None:
-    """修复随 v0.3.6 发布，版本号必须在代码中体现。"""
-    assert oidcauth.OidcAuth.plugin_version == "0.3.6"
+def test_plugin_version_is_0_3_7() -> None:
+    """修复与主题功能随 v0.3.7 发布，版本号必须在代码中体现。"""
+    assert oidcauth.OidcAuth.plugin_version == "0.3.7"
 
 
 def test_auth_ticket_factory_defaults_to_host_module() -> None:
@@ -381,3 +381,65 @@ def test_callback_html_delivers_through_multiple_channels() -> None:
     assert "moviepilot-oidcauth:last-payload" in html
     assert "window.close" in html
     assert "ticket-abc" in html
+
+
+def test_bind_callback_stores_error_result_for_nonce_polling(monkeypatch) -> None:
+    """绑定失败时服务端按 nonce 缓存真实错误，供绑定页轮询展示。"""
+    user = SimpleNamespace(id=7, name="alice", is_active=True)
+
+    class FakeUserOper:
+        """按 ID 返回测试用户。"""
+
+        def get_by_id(self, _user_id: int):
+            """返回测试用户。"""
+            return user
+
+    # 该 OIDC 身份已绑定其他用户（user_id 999 ≠ 当前用户 7）
+    plugin, saved = _make_plugin(binding={"user_id": 999})
+    monkeypatch.setattr(oidcauth, "UserOper", FakeUserOper)
+
+    response = plugin._handle_bind_callback(
+        state_data={"user_id": user.id},
+        userinfo={"preferred_username": user.name},
+        sub="subject-conflict",
+        nonce="bind-nonce-conflict",
+    )
+
+    assert response.status_code == 200
+    result = plugin.bind_result("bind-nonce-conflict").data
+    assert result["status"] == "done"
+    assert result["success"] is False
+    assert result["error"] == "bind_conflict"
+    assert "已绑定其他用户" in result["message"]
+    assert saved == {}
+
+
+def test_bind_callback_stores_success_result_for_nonce_polling(monkeypatch) -> None:
+    """绑定成功时轮询接口返回 bound=True，并写入双向绑定数据。"""
+    user = SimpleNamespace(id=7, name="alice", is_active=True)
+
+    class FakeUserOper:
+        """按 ID 返回测试用户。"""
+
+        def get_by_id(self, _user_id: int):
+            """返回测试用户。"""
+            return user
+
+    plugin, saved = _make_plugin(binding=None)
+    monkeypatch.setattr(oidcauth, "UserOper", FakeUserOper)
+
+    response = plugin._handle_bind_callback(
+        state_data={"user_id": user.id},
+        userinfo={"preferred_username": user.name, "email": "alice@example.com"},
+        sub="subject-bind-ok",
+        nonce="bind-nonce-ok",
+    )
+
+    assert response.status_code == 200
+    result = plugin.bind_result("bind-nonce-ok").data
+    assert result["status"] == "done"
+    assert result["success"] is True
+    assert result["data"] == {"bound": True}
+    assert len(saved) == 2
+    # 其他 nonce 尚未回调完成
+    assert plugin.bind_result("bind-nonce-unknown").data == {"status": "pending"}

@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { useHostTheme } from '../composables/useHostTheme'
 
 const props = defineProps({
   api: { type: Object, default: () => ({}) },
@@ -64,20 +65,7 @@ const shortSub = computed(() => {
   return sub.slice(0, 16) + '…'
 })
 
-const isLight = ref(false)
-
-function detectTheme() {
-  const html = document.documentElement
-  const cls = html.className || ''
-  const dataset = html.dataset || {}
-  if (cls.includes('v-theme--light')) { isLight.value = true; return }
-  if (cls.includes('v-theme--dark')) { isLight.value = false; return }
-  if (dataset.theme === 'light') { isLight.value = true; return }
-  if (dataset.theme === 'dark') { isLight.value = false; return }
-  if (cls.includes('dark')) { isLight.value = false; return }
-  if (cls.includes('light')) { isLight.value = true; return }
-  isLight.value = false
-}
+const { isLight, isGlass } = useHostTheme()
 
 function unwrap(response) {
   if (response && Object.prototype.hasOwnProperty.call(response, 'data')) {
@@ -109,15 +97,102 @@ function clearBindPopupTimer() {
   }
 }
 
-async function handleBindMessage(event) {
-  if (event.origin !== window.location.origin) return
-  if (event.data?.type !== 'oidcauth_bind_callback') return
-  bindMessageReceived = true
+const CALLBACK_CHANNEL_NAME = 'moviepilot-oidcauth'
+const CALLBACK_STORAGE_KEY = 'moviepilot-oidcauth:last-payload'
+
+let bindNonce = ''
+let bindResultChannel = null
+let bindResultPollCount = 0
+
+/** 生成绑定回调结果的一次性标识（服务端按此缓存结果供轮询）。 */
+function createBindNonce() {
+  if (typeof window.crypto?.randomUUID === 'function') {
+    return window.crypto.randomUUID()
+  }
+  return `${Date.now()}-${Math.random().toString(16).slice(2)}`
+}
+
+/** 注销绑定回调的全部监听通道。 */
+function stopBindListening() {
   window.removeEventListener('message', handleBindMessage)
+  window.removeEventListener('storage', handleBindStorage)
+  if (bindResultChannel) {
+    try {
+      bindResultChannel.close()
+    } catch (_) {
+      // 忽略关闭异常
+    }
+    bindResultChannel = null
+  }
+}
+
+/** 注册绑定回调的监听通道：postMessage / BroadcastChannel / localStorage。 */
+function startBindListening() {
+  window.addEventListener('message', handleBindMessage)
+  window.addEventListener('storage', handleBindStorage)
+  try {
+    bindResultChannel =
+      typeof BroadcastChannel === 'function'
+        ? new BroadcastChannel(CALLBACK_CHANNEL_NAME)
+        : null
+    if (bindResultChannel) {
+      bindResultChannel.onmessage = event => handleBindPayload(event.data)
+    }
+  } catch (_) {
+    bindResultChannel = null
+  }
+}
+
+/** 读取回调页写入 localStorage 的兜底载荷。 */
+function readStoredBindPayload() {
+  try {
+    const raw = window.localStorage.getItem(CALLBACK_STORAGE_KEY)
+    if (!raw) return false
+    const payload = JSON.parse(raw)
+    if (payload?.type !== 'oidcauth_bind_callback') return false
+    return handleBindPayload(payload)
+  } catch (_) {
+    return false
+  }
+}
+
+/** 轮询服务端缓存的绑定回调结果，拿到真实成功/失败原因。 */
+async function fetchBindResult() {
+  if (!bindNonce) return false
+  try {
+    const response = await props.api.get(
+      `${pluginBase.value}/bind-result?nonce=${encodeURIComponent(bindNonce)}`,
+    )
+    const result = unwrap(response)
+    if (result?.status !== 'done') return false
+    return handleBindPayload({
+      type: 'oidcauth_bind_callback',
+      success: result.success,
+      error: result.error,
+      message: result.message,
+      data: result.data,
+    })
+  } catch (_) {
+    return false
+  }
+}
+
+/**
+ * 处理一次绑定回调载荷（postMessage / 广播 / localStorage / 轮询共用入口）。
+ * 成功时刷新状态；失败时展示服务端返回的真实原因，而不是统一的“窗口已关闭”。
+ */
+async function handleBindPayload(payload) {
+  if (bindMessageReceived) return false
+  if (!payload || payload.type !== 'oidcauth_bind_callback') return false
+  const nonce = payload.data?.nonce
+  if (bindNonce && nonce && nonce !== bindNonce) return false
+  bindMessageReceived = true
   clearBindPopupTimer()
+  stopBindListening()
   step1State.value = 'done'
   step2State.value = 'done'
-  if (event.data.success) {
+  binding.value = false
+  if (payload.success) {
     step3State.value = 'loading'
     for (let attempt = 0; attempt < 10; attempt++) {
       await loadStatus()
@@ -125,18 +200,31 @@ async function handleBindMessage(event) {
         step3State.value = 'done'
         bindSuccessMessage.value = 'OIDC 账号已绑定'
         bindErrorMessage.value = ''
-        binding.value = false
-        return
+        return true
       }
       await new Promise(r => setTimeout(r, 1500))
     }
     step3State.value = 'error'
-    bindErrorMessage.value = '绑定失败：未检测到绑定状态，请重试'
-    binding.value = false
-  } else {
-    step3State.value = 'error'
-    bindErrorMessage.value = event.data?.message || '绑定失败'
-    binding.value = false
+    bindErrorMessage.value =
+      payload.message || '绑定已提交，但查询绑定状态超时，请刷新页面确认'
+    return true
+  }
+  step3State.value = 'error'
+  bindErrorMessage.value = payload.message || payload.error || '绑定失败'
+  return true
+}
+
+function handleBindMessage(event) {
+  if (event.origin !== window.location.origin) return
+  handleBindPayload(event.data)
+}
+
+function handleBindStorage(event) {
+  if (event.key !== CALLBACK_STORAGE_KEY || !event.newValue) return
+  try {
+    handleBindPayload(JSON.parse(event.newValue))
+  } catch (_) {
+    // 忽略脏数据
   }
 }
 
@@ -146,20 +234,25 @@ async function bindAccount() {
   bindSuccessMessage.value = ''
   bindMessageReceived = false
   bindPollingLock = false
+  bindNonce = createBindNonce()
+  bindResultPollCount = 0
   step1State.value = 'pending'
   step2State.value = 'pending'
   step3State.value = 'pending'
   try {
-    const response = await props.api.post(`${pluginBase.value}/bind/start`, {})
+    const response = await props.api.post(
+      `${pluginBase.value}/bind/start?nonce=${encodeURIComponent(bindNonce)}`,
+      {},
+    )
     const authorizeUrl = response?.data?.authorize_url
     if (!response?.success || !authorizeUrl) {
       throw new Error(response?.message || '无法发起绑定')
     }
     step1State.value = 'loading'
-    window.addEventListener('message', handleBindMessage)
+    startBindListening()
     const popup = window.open(authorizeUrl, 'moviepilot_oidc_bind', 'width=600,height=720,left=200,top=80')
     if (!popup) {
-      window.removeEventListener('message', handleBindMessage)
+      stopBindListening()
       step1State.value = 'error'
       throw new Error('浏览器阻止了认证弹窗')
     }
@@ -171,15 +264,20 @@ async function bindAccount() {
       }
     }, 3000)
     bindPopupTimer = setInterval(async () => {
-      if (bindPollingLock) return
+      if (bindPollingLock || bindMessageReceived) return
       bindPollingLock = true
       try {
-        if (!popup.closed && !bindMessageReceived) {
+        // 1) 优先取服务端缓存的真实回调结果（失败原因/成功）
+        if (await fetchBindResult()) return
+        // 2) 再读回调页写入本地存储的载荷（postMessage 丢失时兜底）
+        if (readStoredBindPayload()) return
+        // 3) 弹窗未关闭时轮询绑定状态，绑定生效则提前结束
+        if (!popup.closed) {
           await loadStatus()
           if (isBound.value) {
             bindMessageReceived = true
             clearBindPopupTimer()
-            window.removeEventListener('message', handleBindMessage)
+            stopBindListening()
             step1State.value = 'done'
             step2State.value = 'done'
             step3State.value = 'done'
@@ -187,27 +285,26 @@ async function bindAccount() {
             bindErrorMessage.value = ''
             binding.value = false
             try { popup.close() } catch (_) { }
-            return
           }
           return
         }
-        if (!popup.closed) return
-        // 弹窗关闭
+        // 4) 弹窗已关闭：给服务端结果一点落库时间，再重试若干次
+        bindResultPollCount += 1
+        if (bindResultPollCount < 6) return
         clearBindPopupTimer()
-        window.removeEventListener('message', handleBindMessage)
-        if (!binding.value) return
+        stopBindListening()
         binding.value = false
         if (bindMessageReceived) return
-        if (step1State.value === 'loading') {
-          step1State.value = 'done'
-        }
-        step2State.value = 'error'
-        bindErrorMessage.value = '窗口已关闭，请重试'
+        if (step1State.value === 'loading') step1State.value = 'done'
+        step2State.value = 'done'
+        step3State.value = 'error'
+        bindErrorMessage.value = '认证窗口已关闭，未收到绑定结果，请重试'
       } finally {
         bindPollingLock = false
       }
     }, 1000)
   } catch (error) {
+    stopBindListening()
     binding.value = false
     bindErrorMessage.value = error?.message || '绑定失败'
   }
@@ -234,29 +331,23 @@ async function unbindAccount() {
   }
 }
 
-let themeObserver = null
-
 onMounted(() => {
   loadStatus()
   document.documentElement.style.overflow = 'hidden'
   document.body.style.overflow = 'hidden'
-  detectTheme()
-  themeObserver = new MutationObserver(detectTheme)
-  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme'] })
 })
 
 onUnmounted(() => {
   clearBindPopupTimer()
   if (idpLoadTimer) clearTimeout(idpLoadTimer)
   window.removeEventListener('message', handleBindMessage)
-  if (themeObserver) { themeObserver.disconnect(); themeObserver = null }
   document.documentElement.style.overflow = ''
   document.body.style.overflow = ''
 })
 </script>
 
 <template>
-  <div class="oidc-page" :class="{ 'oidc-light': isLight }">
+  <div class="oidc-page" :class="{ 'oidc-light': isLight, 'oidc-glass': isGlass }">
     <!-- 背景装饰层 -->
     <div class="oidc-bg-decor">
       <div class="oidc-bg-blob oidc-bg-blob-1"></div>
@@ -531,7 +622,7 @@ onUnmounted(() => {
   max-height: 100vh;
   box-sizing: border-box;
   padding: 24px 32px 16px;
-  color: #e4e4e7;
+  color: #fff;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
   background: #0c0c10;
   display: flex;
@@ -681,13 +772,13 @@ onUnmounted(() => {
 }
 .oidc-left-sub {
   font-size: 14px;
-  color: rgba(255, 255, 255, 0.35);
+  color: #fff;
   margin: 4px 0 0;
   line-height: 1.3;
 }
 .oidc-left-desc {
   font-size: 14px;
-  color: rgba(255, 255, 255, 0.45);
+  color: #fff;
   line-height: 1.7;
   margin: 0 0 16px;
   max-width: 420px;
@@ -701,7 +792,7 @@ onUnmounted(() => {
 }
 .oidc-left-tag {
   font-size: 12px;
-  color: rgba(255, 255, 255, 0.4);
+  color: #fff;
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid rgba(255, 255, 255, 0.07);
   border-radius: 6px;
@@ -787,12 +878,12 @@ onUnmounted(() => {
 .feature-title {
   font-size: 14px;
   font-weight: 500;
-  color: rgba(255, 255, 255, 0.8);
+  color: #fff;
   line-height: 1.4;
 }
 .feature-desc {
   font-size: 12px;
-  color: rgba(255, 255, 255, 0.35);
+  color: #fff;
   line-height: 1.6;
 }
 
@@ -827,13 +918,13 @@ onUnmounted(() => {
 .oidc-right-title {
   font-size: 18px;
   font-weight: 600;
-  color: #f1f1f5;
+  color: #fff;
   margin: 0 0 8px;
   line-height: 1.3;
 }
 .oidc-right-sub {
   font-size: 13px;
-  color: rgba(255, 255, 255, 0.35);
+  color: #fff;
   margin: 0;
   line-height: 1.3;
 }
@@ -853,7 +944,7 @@ onUnmounted(() => {
   border-radius: 10px;
   background: rgba(234, 179, 8, 0.08);
   border: 1px solid rgba(234, 179, 8, 0.15);
-  color: #eab308;
+  color: #fff;
   font-size: 13px;
   font-weight: 500;
 }
@@ -965,13 +1056,13 @@ onUnmounted(() => {
 .oidc-step-title {
   font-size: 14px;
   font-weight: 600;
-  color: rgba(255, 255, 255, 0.75);
+  color: #fff;
   line-height: 1.4;
   transition: color 0.2s ease;
 }
 .oidc-step-desc {
   font-size: 13px;
-  color: rgba(255, 255, 255, 0.35);
+  color: #fff;
   line-height: 1.5;
   transition: color 0.2s ease;
 }
@@ -982,7 +1073,7 @@ onUnmounted(() => {
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  color: #10b981;
+  color: #fff;
   background: rgba(16, 185, 129, 0.08);
   border: 1px solid rgba(16, 185, 129, 0.12);
   border-radius: 999px;
@@ -1017,7 +1108,7 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  color: rgba(255, 255, 255, 0.4);
+  color: #fff;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -1028,7 +1119,7 @@ onUnmounted(() => {
   opacity: 0.5;
 }
 .oidc-info-row-value {
-  color: rgba(255, 255, 255, 0.75);
+  color: #fff;
   font-weight: 500;
   font-size: 12px;
   white-space: nowrap;
@@ -1043,7 +1134,7 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  color: #10b981;
+  color: #fff;
   font-weight: 500;
   margin-left: 12px;
 }
@@ -1056,7 +1147,7 @@ onUnmounted(() => {
 }
 .oidc-bound-desc {
   font-size: 13px;
-  color: rgba(255, 255, 255, 0.35);
+  color: #fff;
   margin: 0;
   line-height: 1.6;
 }
@@ -1109,7 +1200,7 @@ onUnmounted(() => {
 /* 解绑 */
 .oidc-btn-unbind {
   background: rgba(239, 68, 68, 0.08);
-  color: #f87171;
+  color: #fff;
   border: 1px solid rgba(239, 68, 68, 0.15);
 }
 .oidc-btn-unbind:hover:not(:disabled) {
@@ -1118,7 +1209,7 @@ onUnmounted(() => {
 }
 .oidc-unbind-confirm-text {
   font-size: 13px;
-  color: rgba(255, 255, 255, 0.4);
+  color: #fff;
   margin: 0 0 12px;
   text-align: center;
 }
@@ -1132,7 +1223,7 @@ onUnmounted(() => {
 }
 .oidc-btn-outline {
   background: transparent;
-  color: rgba(255, 255, 255, 0.55);
+  color: #fff;
   border: 1px solid rgba(255, 255, 255, 0.1);
 }
 .oidc-btn-outline:hover:not(:disabled) {
@@ -1141,7 +1232,7 @@ onUnmounted(() => {
 }
 .oidc-btn-danger {
   background: rgba(239, 68, 68, 0.12);
-  color: #f87171;
+  color: #fff;
   border: 1px solid rgba(239, 68, 68, 0.2);
 }
 .oidc-btn-danger:hover:not(:disabled) {
@@ -1160,12 +1251,12 @@ onUnmounted(() => {
 }
 .oidc-alert-error {
   background: rgba(239, 68, 68, 0.1);
-  color: #f87171;
+  color: #fff;
   border: 1px solid rgba(239, 68, 68, 0.15);
 }
 .oidc-alert-success {
   background: rgba(16, 185, 129, 0.1);
-  color: #34d399;
+  color: #fff;
   border: 1px solid rgba(16, 185, 129, 0.15);
 }
 
@@ -1187,7 +1278,7 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   font-size: 12px;
-  color: rgba(255, 255, 255, 0.2);
+  color: #fff;
 }
 .oidc-bottom-left {
   display: inline-flex;
@@ -1201,7 +1292,7 @@ onUnmounted(() => {
   color: rgba(234, 179, 8, 0.6);
 }
 .oidc-bottom-right {
-  color: rgba(255, 255, 255, 0.2);
+  color: #fff;
   font-size: 11px;
 }
 
@@ -1243,11 +1334,11 @@ onUnmounted(() => {
 }
 
 /* 浅色左侧 */
-.oidc-page.oidc-light .oidc-left-title { color: #111827; }
-.oidc-page.oidc-light .oidc-left-sub { color: rgba(0, 0, 0, 0.45); }
-.oidc-page.oidc-light .oidc-left-desc { color: rgba(0, 0, 0, 0.55); }
+.oidc-page.oidc-light .oidc-left-title { color: #000; }
+.oidc-page.oidc-light .oidc-left-sub { color: #000; }
+.oidc-page.oidc-light .oidc-left-desc { color: #000; }
 .oidc-page.oidc-light .oidc-left-tag {
-  color: rgba(0, 0, 0, 0.5);
+  color: #000;
   background: rgba(0, 0, 0, 0.03);
   border-color: rgba(0, 0, 0, 0.07);
 }
@@ -1274,12 +1365,12 @@ onUnmounted(() => {
   background: rgba(234, 179, 8, 0.04);
   border-color: rgba(234, 179, 8, 0.1);
 }
-.oidc-page.oidc-light .feature-title { color: rgba(0, 0, 0, 0.8); }
-.oidc-page.oidc-light .feature-desc { color: rgba(0, 0, 0, 0.45); }
+.oidc-page.oidc-light .feature-title { color: #000; }
+.oidc-page.oidc-light .feature-desc { color: #000; }
 
 /* 浅色右侧 */
-.oidc-page.oidc-light .oidc-right-title { color: #111827; }
-.oidc-page.oidc-light .oidc-right-sub { color: rgba(0, 0, 0, 0.45); }
+.oidc-page.oidc-light .oidc-right-title { color: #000; }
+.oidc-page.oidc-light .oidc-right-sub { color: #000; }
 
 /* 浅色步骤 */
 .oidc-page.oidc-light .oidc-step {
@@ -1302,12 +1393,12 @@ onUnmounted(() => {
   border-color: rgba(239, 68, 68, 0.15);
   background: rgba(239, 68, 68, 0.04);
 }
-.oidc-page.oidc-light .oidc-step-title { color: rgba(0, 0, 0, 0.8); }
-.oidc-page.oidc-light .oidc-step-desc { color: rgba(0, 0, 0, 0.45); }
+.oidc-page.oidc-light .oidc-step-title { color: #000; }
+.oidc-page.oidc-light .oidc-step-desc { color: #000; }
 .oidc-page.oidc-light .oidc-disabled-banner {
   background: rgba(234, 179, 8, 0.06);
   border-color: rgba(234, 179, 8, 0.2);
-  color: #b45309;
+  color: #000;
 }
 
 /* 浅色信息行 */
@@ -1315,29 +1406,425 @@ onUnmounted(() => {
   background: #f8fafc;
   border-color: rgba(0, 0, 0, 0.05);
 }
-.oidc-page.oidc-light .oidc-info-row-label { color: rgba(0, 0, 0, 0.45); }
-.oidc-page.oidc-light .oidc-info-row-value { color: rgba(0, 0, 0, 0.75); }
-.oidc-page.oidc-light .oidc-bound-desc { color: rgba(0, 0, 0, 0.45); }
+.oidc-page.oidc-light .oidc-info-row-label { color: #000; }
+.oidc-page.oidc-light .oidc-info-row-value { color: #000; }
+.oidc-page.oidc-light .oidc-bound-desc { color: #000; }
 
 /* 浅色按钮 */
 .oidc-page.oidc-light .oidc-btn-outline {
-  color: rgba(0, 0, 0, 0.5);
+  color: #000;
   border-color: rgba(0, 0, 0, 0.1);
 }
 .oidc-page.oidc-light .oidc-btn-outline:hover:not(:disabled) {
   background: rgba(0, 0, 0, 0.03);
   border-color: rgba(0, 0, 0, 0.18);
 }
-.oidc-page.oidc-light .oidc-unbind-confirm-text { color: rgba(0, 0, 0, 0.45); }
+.oidc-page.oidc-light .oidc-unbind-confirm-text { color: #000; }
 
 /* 浅色底部 */
 .oidc-page.oidc-light .oidc-bottom-line { background: rgba(0, 0, 0, 0.08); }
-.oidc-page.oidc-light .oidc-bottom-content { color: rgba(0, 0, 0, 0.25); }
-.oidc-page.oidc-light .oidc-bottom-right { color: rgba(0, 0, 0, 0.25); }
+.oidc-page.oidc-light .oidc-bottom-content { color: #000; }
+.oidc-page.oidc-light .oidc-bottom-right { color: #000; }
 
 /* spinner - 浅色下保持可读 */
 .oidc-page.oidc-light .oidc-spinner {
   border-color: rgba(0, 0, 0, 0.15);
   border-top-color: #7c3aed;
+}
+/* 浅色下语义色（按钮/提示/状态/特性图标）同步加深，保证可读 */
+.oidc-page.oidc-light .feature-purple { color: #7c3aed; }
+.oidc-page.oidc-light .feature-blue-bg { color: #2563eb; }
+.oidc-page.oidc-light .feature-green-bg { color: #059669; }
+.oidc-page.oidc-light .feature-yellow-bg { color: #d97706; }
+.oidc-page.oidc-light .oidc-bound-badge {
+  color: #000;
+  background: rgba(16, 185, 129, 0.1);
+}
+.oidc-page.oidc-light .oidc-info-row-status { color: #000; }
+.oidc-page.oidc-light .oidc-btn-unbind,
+.oidc-page.oidc-light .oidc-btn-danger { color: #000; }
+.oidc-page.oidc-light .oidc-btn-unbind { background: rgba(239, 68, 68, 0.08); }
+.oidc-page.oidc-light .oidc-btn-danger { background: rgba(239, 68, 68, 0.1); }
+.oidc-page.oidc-light .oidc-alert-error { color: #000; }
+.oidc-page.oidc-light .oidc-alert-success { color: #000; }
+.oidc-page.oidc-light .oidc-warn-icon { color: #b45309; }/* ===== 玻璃材质：跟随宿主 html[data-theme='glass'] ===== */
+/* 宿主在玻璃材质下提供壁纸光学层，页面背景保持透明才能透出材质；卡片使用宿主投影的玻璃变量。 */
+.oidc-page.oidc-glass {
+  background: transparent;
+}
+.oidc-page.oidc-glass .oidc-bg-decor {
+  opacity: 0.6;
+}
+.oidc-page.oidc-glass .oidc-bg-grid {
+  opacity: 0.5;
+}
+.oidc-page.oidc-glass .oidc-card {
+  background: var(--glass-surface-raised, rgba(24, 34, 53, 0.45));
+  border: 1px solid var(--glass-border-raised, rgba(255, 255, 255, 0.12));
+  box-shadow: var(--glass-shadow-raised, 0 16px 40px rgba(0, 0, 0, 0.18));
+  -webkit-backdrop-filter: blur(var(--glass-blur-raised, 32px)) saturate(var(--glass-saturate, 145%));
+  backdrop-filter: blur(var(--glass-blur-raised, 32px)) saturate(var(--glass-saturate, 145%));
+}
+.oidc-page.oidc-glass .oidc-step,
+.oidc-page.oidc-glass .oidc-info-row,
+.oidc-page.oidc-glass .feature-card,
+.oidc-page.oidc-glass .oidc-disabled-banner,
+.oidc-page.oidc-glass .oidc-bound-badge {
+  background: var(--glass-surface-soft, rgba(255, 255, 255, 0.05));
+  border-color: var(--glass-border, rgba(255, 255, 255, 0.1));
+  -webkit-backdrop-filter: blur(var(--glass-blur-surface, 16px)) saturate(var(--glass-saturate, 145%));
+  backdrop-filter: blur(var(--glass-blur-surface, 16px)) saturate(var(--glass-saturate, 145%));
+}
+.oidc-page.oidc-glass .oidc-step:hover,
+.oidc-page.oidc-glass .oidc-step-active {
+  background: var(--glass-surface, rgba(255, 255, 255, 0.08));
+}
+/* 账号图标是品牌元素，玻璃/明暗模式下保持原紫色渐变与白字图标，不套玻璃材质。 */
+.oidc-page.oidc-glass .oidc-bottom-line {
+  background: var(--glass-border, rgba(255, 255, 255, 0.1));
+}
+
+/* 明暗与材质切换时平滑过渡，避免实时跟随系统时闪变。 */
+.oidc-page,
+.oidc-page .oidc-card,
+.oidc-page .oidc-step,
+.oidc-page .oidc-info-row,
+.oidc-page .feature-card {
+  transition: background-color 0.24s ease, border-color 0.24s ease, color 0.24s ease, box-shadow 0.24s ease;
+}
+</style>
+
+<style>
+/* 兜底：宿主属性或系统配色变化时，文字与表面同步切换（不依赖 JS 类名） */
+html[data-glass-color-scheme='light'] .oidc-page .oidc-bg-blob-1,
+html[data-theme-preference='light'] .oidc-page .oidc-bg-blob-1 {
+  background: radial-gradient(circle, rgba(124, 58, 237, 0.08) 0%, transparent 70%);
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-bg-blob-2,
+html[data-theme-preference='light'] .oidc-page .oidc-bg-blob-2 {
+  background: radial-gradient(circle, rgba(79, 70, 229, 0.06) 0%, transparent 70%);
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-bg-grid,
+html[data-theme-preference='light'] .oidc-page .oidc-bg-grid {
+  background-image:
+    linear-gradient(rgba(0, 0, 0, 0.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0, 0, 0, 0.05) 1px, transparent 1px);
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-bg-orb-1,
+html[data-theme-preference='light'] .oidc-page .oidc-bg-orb-1 {
+  background: rgba(124, 58, 237, 0.12);
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-bg-orb-2,
+html[data-theme-preference='light'] .oidc-page .oidc-bg-orb-2 {
+  background: rgba(79, 70, 229, 0.1);
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-bg-orb-3,
+html[data-theme-preference='light'] .oidc-page .oidc-bg-orb-3 {
+  background: rgba(139, 92, 246, 0.14);
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-left-sub,
+html[data-theme-preference='light'] .oidc-page .oidc-left-sub {
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-left-desc,
+html[data-theme-preference='light'] .oidc-page .oidc-left-desc {
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-left-tag,
+html[data-theme-preference='light'] .oidc-page .oidc-left-tag {
+  color: #000;
+  background: rgba(0, 0, 0, 0.03);
+  border-color: rgba(0, 0, 0, 0.07);
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-left-tag-sep,
+html[data-theme-preference='light'] .oidc-page .oidc-left-tag-sep {
+  background: rgba(0, 0, 0, 0.12);
+}
+html[data-glass-color-scheme='light'] .oidc-page .feature-card.feature-violet,
+html[data-theme-preference='light'] .oidc-page .feature-card.feature-violet {
+  background: rgba(124, 58, 237, 0.04);
+  border-color: rgba(124, 58, 237, 0.1);
+}
+html[data-glass-color-scheme='light'] .oidc-page .feature-card.feature-blue,
+html[data-theme-preference='light'] .oidc-page .feature-card.feature-blue {
+  background: rgba(59, 130, 246, 0.04);
+  border-color: rgba(59, 130, 246, 0.1);
+}
+html[data-glass-color-scheme='light'] .oidc-page .feature-card.feature-green,
+html[data-theme-preference='light'] .oidc-page .feature-card.feature-green {
+  background: rgba(16, 185, 129, 0.04);
+  border-color: rgba(16, 185, 129, 0.1);
+}
+html[data-glass-color-scheme='light'] .oidc-page .feature-card.feature-amber,
+html[data-theme-preference='light'] .oidc-page .feature-card.feature-amber {
+  background: rgba(234, 179, 8, 0.04);
+  border-color: rgba(234, 179, 8, 0.1);
+}
+html[data-glass-color-scheme='light'] .oidc-page .feature-title,
+html[data-theme-preference='light'] .oidc-page .feature-title {
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .feature-desc,
+html[data-theme-preference='light'] .oidc-page .feature-desc {
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-right-sub,
+html[data-theme-preference='light'] .oidc-page .oidc-right-sub {
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-step:hover,
+html[data-theme-preference='light'] .oidc-page .oidc-step:hover {
+  background: #f1f5f9;
+  border-color: rgba(0, 0, 0, 0.1);
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-step-active,
+html[data-theme-preference='light'] .oidc-page .oidc-step-active {
+  background: #f1f5f9;
+  border-color: rgba(0, 0, 0, 0.1);
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-step-done-step,
+html[data-theme-preference='light'] .oidc-page .oidc-step-done-step {
+  border-color: rgba(16, 185, 129, 0.15);
+  background: rgba(16, 185, 129, 0.04);
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-step-error-step,
+html[data-theme-preference='light'] .oidc-page .oidc-step-error-step {
+  border-color: rgba(239, 68, 68, 0.15);
+  background: rgba(239, 68, 68, 0.04);
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-step-title,
+html[data-theme-preference='light'] .oidc-page .oidc-step-title {
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-step-desc,
+html[data-theme-preference='light'] .oidc-page .oidc-step-desc {
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-disabled-banner,
+html[data-theme-preference='light'] .oidc-page .oidc-disabled-banner {
+  background: rgba(234, 179, 8, 0.06);
+  border-color: rgba(234, 179, 8, 0.2);
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-info-row-label,
+html[data-theme-preference='light'] .oidc-page .oidc-info-row-label {
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-info-row-value,
+html[data-theme-preference='light'] .oidc-page .oidc-info-row-value {
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-bound-desc,
+html[data-theme-preference='light'] .oidc-page .oidc-bound-desc {
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-btn-outline:hover:not(:disabled),
+html[data-theme-preference='light'] .oidc-page .oidc-btn-outline:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.03);
+  border-color: rgba(0, 0, 0, 0.18);
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-unbind-confirm-text,
+html[data-theme-preference='light'] .oidc-page .oidc-unbind-confirm-text {
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-bottom-content,
+html[data-theme-preference='light'] .oidc-page .oidc-bottom-content {
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-bottom-right,
+html[data-theme-preference='light'] .oidc-page .oidc-bottom-right {
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .feature-blue-bg,
+html[data-theme-preference='light'] .oidc-page .feature-blue-bg {
+  color: #2563eb;
+}
+html[data-glass-color-scheme='light'] .oidc-page .feature-green-bg,
+html[data-theme-preference='light'] .oidc-page .feature-green-bg {
+  color: #059669;
+}
+html[data-glass-color-scheme='light'] .oidc-page .feature-yellow-bg,
+html[data-theme-preference='light'] .oidc-page .feature-yellow-bg {
+  color: #d97706;
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-bound-badge,
+html[data-theme-preference='light'] .oidc-page .oidc-bound-badge {
+  color: #000;
+  background: rgba(16, 185, 129, 0.1);
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-info-row-status,
+html[data-theme-preference='light'] .oidc-page .oidc-info-row-status {
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-btn-unbind,
+html[data-theme-preference='light'] .oidc-page .oidc-btn-unbind,
+html[data-glass-color-scheme='light'] .oidc-page .oidc-btn-danger,
+html[data-theme-preference='light'] .oidc-page .oidc-btn-danger {
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-btn-unbind,
+html[data-theme-preference='light'] .oidc-page .oidc-btn-unbind {
+  background: rgba(239, 68, 68, 0.08);
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-btn-danger,
+html[data-theme-preference='light'] .oidc-page .oidc-btn-danger {
+  background: rgba(239, 68, 68, 0.1);
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-alert-error,
+html[data-theme-preference='light'] .oidc-page .oidc-alert-error {
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-alert-success,
+html[data-theme-preference='light'] .oidc-page .oidc-alert-success {
+  color: #000;
+}
+html[data-glass-color-scheme='light'] .oidc-page .oidc-warn-icon,
+html[data-theme-preference='light'] .oidc-page .oidc-warn-icon {
+  color: #b45309;
+}
+@media (prefers-color-scheme: light) {
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-bg-blob-1 {
+    background: radial-gradient(circle, rgba(124, 58, 237, 0.08) 0%, transparent 70%);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-bg-blob-2 {
+    background: radial-gradient(circle, rgba(79, 70, 229, 0.06) 0%, transparent 70%);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-bg-grid {
+    background-image:
+        linear-gradient(rgba(0, 0, 0, 0.05) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(0, 0, 0, 0.05) 1px, transparent 1px);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-bg-orb-1 {
+    background: rgba(124, 58, 237, 0.12);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-bg-orb-2 {
+    background: rgba(79, 70, 229, 0.1);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-bg-orb-3 {
+    background: rgba(139, 92, 246, 0.14);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-left-sub {
+    color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-left-desc {
+    color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-left-tag {
+    color: #000;
+      background: rgba(0, 0, 0, 0.03);
+      border-color: rgba(0, 0, 0, 0.07);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-left-tag-sep {
+    background: rgba(0, 0, 0, 0.12);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .feature-card.feature-violet {
+    background: rgba(124, 58, 237, 0.04);
+      border-color: rgba(124, 58, 237, 0.1);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .feature-card.feature-blue {
+    background: rgba(59, 130, 246, 0.04);
+      border-color: rgba(59, 130, 246, 0.1);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .feature-card.feature-green {
+    background: rgba(16, 185, 129, 0.04);
+      border-color: rgba(16, 185, 129, 0.1);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .feature-card.feature-amber {
+    background: rgba(234, 179, 8, 0.04);
+      border-color: rgba(234, 179, 8, 0.1);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .feature-title {
+    color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .feature-desc {
+    color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-right-sub {
+    color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-step:hover {
+    background: #f1f5f9;
+      border-color: rgba(0, 0, 0, 0.1);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-step-active {
+    background: #f1f5f9;
+      border-color: rgba(0, 0, 0, 0.1);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-step-done-step {
+    border-color: rgba(16, 185, 129, 0.15);
+      background: rgba(16, 185, 129, 0.04);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-step-error-step {
+    border-color: rgba(239, 68, 68, 0.15);
+      background: rgba(239, 68, 68, 0.04);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-step-title {
+    color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-step-desc {
+    color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-disabled-banner {
+    background: rgba(234, 179, 8, 0.06);
+      border-color: rgba(234, 179, 8, 0.2);
+      color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-info-row-label {
+    color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-info-row-value {
+    color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-bound-desc {
+    color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-btn-outline:hover:not(:disabled) {
+    background: rgba(0, 0, 0, 0.03);
+      border-color: rgba(0, 0, 0, 0.18);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-unbind-confirm-text {
+    color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-bottom-content {
+    color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-bottom-right {
+    color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .feature-blue-bg {
+    color: #2563eb;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .feature-green-bg {
+    color: #059669;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .feature-yellow-bg {
+    color: #d97706;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-bound-badge {
+    color: #000;
+      background: rgba(16, 185, 129, 0.1);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-info-row-status {
+    color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-btn-unbind,
+  html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-btn-danger {
+    color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-btn-unbind {
+    background: rgba(239, 68, 68, 0.08);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-btn-danger {
+    background: rgba(239, 68, 68, 0.1);
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-alert-error {
+    color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-alert-success {
+    color: #000;
+  }
+html:not([data-glass-color-scheme='dark']):not([data-theme-preference='dark']) .oidc-page .oidc-warn-icon {
+    color: #b45309;
+  }
 }
 </style>
