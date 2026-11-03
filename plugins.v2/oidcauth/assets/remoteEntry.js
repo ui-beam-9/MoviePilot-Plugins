@@ -3,7 +3,7 @@ const currentImports = {};
       let moduleMap = {
 "./AuthPage":()=>{
       dynamicLoadingCss([], false, './AuthPage');
-      return __federation_import('./__federation_expose_AuthPage-BIzcIIH4.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
+      return __federation_import('./__federation_expose_AuthPage-Biy37CXp.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},
 "./AppPage":()=>{
       dynamicLoadingCss(["__federation_expose_AppPage-CUGenGhV.css"], false, './AppPage');
       return __federation_import('./__federation_expose_AppPage-CA8HJVGh.js').then(module =>Object.keys(module).every(item => exportSet.has(item)) ? () => module.default : () => module)},

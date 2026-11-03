@@ -1,5 +1,21 @@
 # OidcAuth 更新日志
 
+## v0.3.6
+
+### 修复
+
+- **MoviePilot V3 下登录/绑定回调崩溃**：V3 将宿主数据库模型改为显式 Session 原语，`User.get(db=None, ...)` / `User.get_by_name(db=None, ...)` 会抛 `'NoneType' object has no attribute 'execute'`。登录回调、绑定回调、按用户名自动绑定 3 处已改用 V2/V3 均保留的 `UserOper` 兼容访问层（V3 走 `get_by_id`，V2 走 `list()` 兜底），修复 V3 下无法绑定与 OIDC 登录失败（issue #2、上游 jxxghp/MoviePilot-Plugins#1207）。
+- **MoviePilot V2.15.2+ 插件无法加载**：宿主认证模块由 `app.core.auth_bridge` 改名为 `app.core.auth`，插件改为按 `app.core.auth` → `app.core.auth_bridge` 顺序动态加载认证票据工厂，兼顾旧版 V2、V2.15.2+ 与 V3 兼容层（issue #2）。
+- **登录页弹窗关闭后登录无响应**：IdP 的 COOP 等策略会切断 `window.opener`，导致回调页 `postMessage` 丢失。回调页改为 postMessage / BroadcastChannel / localStorage 多通道投递并自动关闭，登录页新增 `nonce` 轮询 `/login-result` 兜底，弹窗关闭后仍能取回票据完成登录。
+- **登录页错误提示显示 `[object Object]`**：`AuthPage` 的错误事件改为向宿主传递字符串消息（宿主只识别 `Error` 或字符串），失败时显示可读中文提示。
+
+### 说明
+
+- 保留 v0.3.5 的「使用代理」开关行为，不随官方 v0.3.4 无条件走 `PROXY_HOST` 的写法回退。
+- 同步官方 v0.3.4 的 V2/V3 用户查询修复并发布 0.3.6，解除插件市场按最高版本合并导致的更新锁死（issue #3）。
+
+---
+
 ## v0.3.5
 
 > **来源**：GitHub Issue [#1](https://github.com/ui-beam-9/MoviePilot-Plugins/issues/1) — 用户 hyuan280 反馈 OIDC 认证默认强制走 MP 代理，导致内网/局域网 IdP 被代理拦截、登录失败，希望「不要默认使用 MP 的代理，使用外网 Provider 的按需开启」。

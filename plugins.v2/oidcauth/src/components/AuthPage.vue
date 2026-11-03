@@ -9,11 +9,21 @@ const props = defineProps({
 
 const emit = defineEmits(['authenticated', 'error', 'close'])
 
+// 回调结果的多通道约定：postMessage / BroadcastChannel / localStorage / 服务端轮询
+const CALLBACK_CHANNEL_NAME = 'moviepilot-oidcauth'
+const CALLBACK_STORAGE_KEY = 'moviepilot-oidcauth:last-payload'
+const RESULT_POLL_INTERVAL_MS = 1000
+const POPUP_CLOSED_GRACE_TICKS = 8
+
 const checking = ref(true)
 const loading = ref(false)
 const errorMessage = ref('')
-let popupTimer = null
+let pollTimer = null
+let messageChannel = null
+let popupWindow = null
 let messageReceived = false
+let callbackNonce = ''
+let popupClosedTicks = 0
 
 const pluginBase = computed(() => `plugin/${props.pluginId || 'OidcAuth'}`)
 const providerName = computed(() => props.provider?.name || 'OIDC 登录')
@@ -26,29 +36,136 @@ function buildApiUrl(path) {
   return `${normalizedBase}${normalizedPath}`
 }
 
-/** 关闭弹窗轮询并清理状态。 */
-function clearPopupTimer() {
-  if (popupTimer) {
-    clearInterval(popupTimer)
-    popupTimer = null
+/** 解包插件接口的 { success, message, data } 响应，兼容裸数据返回。 */
+function unwrap(response) {
+  if (response && Object.prototype.hasOwnProperty.call(response, 'data')) {
+    return response.data
+  }
+  return response
+}
+
+/** 生成登录回调结果的一次性标识（服务端按此缓存结果供轮询）。 */
+function createNonce() {
+  if (typeof window.crypto?.randomUUID === 'function') {
+    return window.crypto.randomUUID()
+  }
+  return `${Date.now()}-${Math.random().toString(16).slice(2)}`
+}
+
+/** 清理结果轮询定时器。 */
+function clearPollTimer() {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
   }
 }
 
-/** 处理 OIDC 回调窗口发回的认证消息。 */
+/** 注销全部回调监听通道。 */
+function stopListening() {
+  window.removeEventListener('message', handleOidcMessage)
+  window.removeEventListener('storage', handleStorageMessage)
+  if (messageChannel) {
+    try {
+      messageChannel.close()
+    } catch (_) {
+      // 忽略关闭异常
+    }
+    messageChannel = null
+  }
+}
+
+/** 标记登录结果已处理并停止等待。 */
+function settle() {
+  messageReceived = true
+  loading.value = false
+  clearPollTimer()
+  stopListening()
+  try {
+    popupWindow?.close()
+  } catch (_) {
+    // 忽略跨域关闭错误
+  }
+  popupWindow = null
+}
+
+/** 处理一次回调载荷（postMessage / 广播 / localStorage / 轮询共用入口）。 */
+function handlePayload(payload) {
+  if (messageReceived) return false
+  if (!payload || payload.type !== 'oidcauth_callback') return false
+  const nonce = payload.data?.nonce
+  if (callbackNonce && nonce && nonce !== callbackNonce) return false
+  settle()
+  if (payload.success && payload.data?.ticket) {
+    emit('authenticated', { ticket: payload.data.ticket })
+    return true
+  }
+  errorMessage.value = payload.message || 'OIDC 认证失败'
+  emit('error', errorMessage.value)
+  return true
+}
+
+/** window.message 通道；IdP 的 COOP 策略可能切断 opener，故仅作快速路径。 */
 function handleOidcMessage(event) {
   if (event.origin !== window.location.origin) return
-  if (event.data?.type !== 'oidcauth_callback') return
-  messageReceived = true
-  window.removeEventListener('message', handleOidcMessage)
-  clearPopupTimer()
-  loading.value = false
-  if (event.data.success && event.data.data?.ticket) {
-    emit('authenticated', { ticket: event.data.data.ticket })
-    return
+  handlePayload(event.data)
+}
+
+/** localStorage storage 事件通道：跨标签页可用，不依赖 opener。 */
+function handleStorageMessage(event) {
+  if (event.key !== CALLBACK_STORAGE_KEY || !event.newValue) return
+  try {
+    handlePayload(JSON.parse(event.newValue))
+  } catch (_) {
+    // 忽略脏数据
   }
-  const message = event.data?.message || 'OIDC 认证失败'
-  errorMessage.value = message
-  emit('error', { message })
+}
+
+/** 读取回调页写入 localStorage 的兜底载荷。 */
+function readStoredPayload() {
+  try {
+    const raw = window.localStorage.getItem(CALLBACK_STORAGE_KEY)
+    if (!raw) return false
+    const handled = handlePayload(JSON.parse(raw))
+    window.localStorage.removeItem(CALLBACK_STORAGE_KEY)
+    return handled
+  } catch (_) {
+    return false
+  }
+}
+
+/** 轮询服务端登录结果，覆盖 postMessage 全部丢失的场景。 */
+async function pollLoginResult() {
+  try {
+    const response = await props.api.get(
+      `${pluginBase.value}/login-result?nonce=${encodeURIComponent(callbackNonce)}`,
+    )
+    const result = unwrap(response)
+    if (result?.status !== 'done') return false
+    return handlePayload({
+      type: 'oidcauth_callback',
+      success: result.success,
+      error: result.error,
+      message: result.message,
+      data: result.data,
+    })
+  } catch (_) {
+    return false
+  }
+}
+
+/** 启动结果轮询；弹窗关闭后仍保留若干次重试。 */
+function startResultPolling() {
+  pollTimer = setInterval(async () => {
+    if (messageReceived) return
+    if (await pollLoginResult()) return
+    if (readStoredPayload()) return
+    if (popupWindow?.closed) popupClosedTicks += 1
+    if (popupClosedTicks >= POPUP_CLOSED_GRACE_TICKS) {
+      settle()
+      errorMessage.value = '认证窗口已关闭'
+      emit('error', errorMessage.value)
+    }
+  }, RESULT_POLL_INTERVAL_MS)
 }
 
 /** 先自检 OIDC 是否已启用，再决定是否发起授权弹窗。 */
@@ -57,49 +174,57 @@ async function checkAndStart() {
   errorMessage.value = ''
   try {
     const response = await props.api.get(`${pluginBase.value}/public/status`)
-    const data = response?.data !== undefined ? response.data : response
+    const data = unwrap(response)
     if (!data?.enabled) {
       errorMessage.value = '管理员未启用OIDC认证，请联系管理员开启'
-      emit('error', { message: errorMessage.value })
+      emit('error', errorMessage.value)
       return
     }
     startLogin()
   } catch {
     errorMessage.value = '无法连接到认证服务'
-    emit('error', { message: errorMessage.value })
+    emit('error', errorMessage.value)
   } finally {
     checking.value = false
   }
 }
 
-/** 发起 OIDC 登录授权弹窗。 */
+/** 发起 OIDC 登录授权弹窗，并建立多通道结果监听。 */
 function startLogin() {
   errorMessage.value = ''
   loading.value = true
   messageReceived = false
+  popupClosedTicks = 0
+  callbackNonce = createNonce()
   window.addEventListener('message', handleOidcMessage)
+  window.addEventListener('storage', handleStorageMessage)
+  try {
+    messageChannel =
+      typeof BroadcastChannel === 'function'
+        ? new BroadcastChannel(CALLBACK_CHANNEL_NAME)
+        : null
+    if (messageChannel) {
+      messageChannel.onmessage = event => handlePayload(event.data)
+    }
+  } catch (_) {
+    messageChannel = null
+  }
   const popup = window.open(
-    buildApiUrl(`${pluginBase.value}/authorize`),
+    buildApiUrl(
+      `${pluginBase.value}/authorize?nonce=${encodeURIComponent(callbackNonce)}`,
+    ),
     'moviepilot_oidc_login',
     'width=600,height=720,left=200,top=80',
   )
   if (!popup) {
+    stopListening()
     loading.value = false
-    window.removeEventListener('message', handleOidcMessage)
     errorMessage.value = '浏览器阻止了认证弹窗'
-    emit('error', { message: errorMessage.value })
+    emit('error', errorMessage.value)
     return
   }
-  popupTimer = setInterval(() => {
-    if (!popup.closed) return
-    clearPopupTimer()
-    window.removeEventListener('message', handleOidcMessage)
-    if (loading.value && !messageReceived) {
-      loading.value = false
-      errorMessage.value = '认证窗口已关闭'
-      emit('error', { message: errorMessage.value })
-    }
-  }, 500)
+  popupWindow = popup
+  startResultPolling()
 }
 
 /** 组件挂载后自检，通过后自动发起登录。 */
@@ -109,8 +234,8 @@ onMounted(() => {
 
 /** 组件卸载时清理监听器和定时器。 */
 onUnmounted(() => {
-  clearPopupTimer()
-  window.removeEventListener('message', handleOidcMessage)
+  clearPollTimer()
+  stopListening()
 })
 </script>
 

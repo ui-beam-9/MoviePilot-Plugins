@@ -3,7 +3,8 @@ import json
 import secrets
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from importlib import import_module
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
 import httpx
@@ -11,12 +12,37 @@ from fastapi import Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app import schemas
-from app.core.auth_bridge import create_plugin_auth_ticket
 from app.core.config import settings
 from app.db.models.user import User
-from app.db.user_oper import get_current_active_user
+from app.db.user_oper import UserOper, get_current_active_user
 from app.log import logger
 from app.plugins import _PluginBase
+
+
+def _load_auth_ticket_factory() -> Callable[..., str]:
+    """
+    按新旧模块顺序加载 MoviePilot 插件认证票据工厂。
+
+    V2.15.2 起宿主认证模块由 ``app.core.auth_bridge`` 改名为 ``app.core.auth``；
+    V3 兼容层同时映射两者。按顺序探测可同时兼容旧版与新版宿主。
+
+    :return: 宿主提供的 ``create_plugin_auth_ticket`` 可调用对象
+    :raises ImportError: 两个候选模块都不提供该工厂
+    """
+    for module_name in ("app.core.auth", "app.core.auth_bridge"):
+        try:
+            module = import_module(module_name)
+        except ModuleNotFoundError as err:
+            if err.name != module_name:
+                raise
+            continue
+        factory = getattr(module, "create_plugin_auth_ticket", None)
+        if callable(factory):
+            return factory
+    raise ImportError("MoviePilot 认证模块未提供 create_plugin_auth_ticket")
+
+
+create_plugin_auth_ticket = _load_auth_ticket_factory()
 
 
 class OidcAuth(_PluginBase):
@@ -33,7 +59,7 @@ class OidcAuth(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/Oidcauth_A.png"
     # 插件版本，必须和 package.v2.json 中保持一致
-    plugin_version = "0.3.5"
+    plugin_version = "0.3.6"
     # 作者信息
     plugin_author = "ui-beam-9,jxxghp"
     author_url = "https://github.com/ui-beam-9"
@@ -53,6 +79,7 @@ class OidcAuth(_PluginBase):
         self._enabled = False
         self._config: Dict[str, Any] = {}
         self._states: Dict[str, Dict[str, Any]] = {}
+        self._login_results: Dict[str, Dict[str, Any]] = {}
         self._state_lock = threading.RLock()
 
     def init_plugin(self, config: dict = None):
@@ -107,6 +134,13 @@ class OidcAuth(_PluginBase):
                 "endpoint": self.callback,
                 "methods": ["GET"],
                 "summary": "OIDC 回调",
+                "allow_anonymous": True,
+            },
+            {
+                "path": "/login-result",
+                "endpoint": self.login_result,
+                "methods": ["GET"],
+                "summary": "查询 OIDC 登录回调结果",
                 "allow_anonymous": True,
             },
             {
@@ -214,6 +248,7 @@ class OidcAuth(_PluginBase):
         """
         with self._state_lock:
             self._states.clear()
+            self._login_results.clear()
 
     def public_status(self) -> schemas.Response:
         """
@@ -230,15 +265,18 @@ class OidcAuth(_PluginBase):
             },
         )
 
-    async def authorize(self, request: Request) -> RedirectResponse:
+    async def authorize(
+        self, request: Request, nonce: Optional[str] = None
+    ) -> RedirectResponse:
         """
         发起 OIDC 登录授权。
 
         :param request: 当前请求
+        :param nonce: 登录页生成的一次性标识，用于回调结果轮询兜底
         :return: IdP 授权跳转响应
         """
         self._ensure_login_ready()
-        state = self._create_state(action="login")
+        state = self._create_state(action="login", nonce=nonce or "")
         redirect_uri = self._callback_url(request)
         authorize_url = await self._build_authorize_url(
             redirect_uri=redirect_uri, state=state
@@ -275,6 +313,7 @@ class OidcAuth(_PluginBase):
                 False, "oidc_invalid_state", "OIDC state 无效或已过期"
             )
         action = state_data.get("action")
+        nonce = str(state_data.get("nonce") or "")
         event_type = "oidcauth_bind_callback" if action == "bind" else "oidcauth_callback"
         try:
             redirect_uri = self._callback_url(request)
@@ -289,9 +328,22 @@ class OidcAuth(_PluginBase):
                 return self._handle_bind_callback(
                     state_data=state_data, userinfo=userinfo, sub=sub
                 )
-            return self._handle_login_callback(userinfo=userinfo, sub=sub)
+            return self._handle_login_callback(
+                userinfo=userinfo, sub=sub, nonce=nonce
+            )
         except Exception as err:
             logger.error(f"OIDC 回调处理失败: {err}", exc_info=True)
+            if action != "bind":
+                # 回调异常也写入登录结果，登录页轮询可拿到具体错误提示
+                self._store_login_result(
+                    nonce,
+                    {
+                        "success": False,
+                        "error": "oidc_error",
+                        "message": str(err),
+                        "data": {},
+                    },
+                )
             return self._callback_html(False, "oidc_error", str(err), event_type=event_type)
 
     def status(
@@ -569,33 +621,56 @@ class OidcAuth(_PluginBase):
             response.raise_for_status()
             return response.json()
 
-    def _handle_login_callback(self, userinfo: dict, sub: str) -> HTMLResponse:
+    def _handle_login_callback(
+        self, userinfo: dict, sub: str, nonce: str = ""
+    ) -> HTMLResponse:
         """
         处理 OIDC 登录回调。
 
+        回调结果同时按前端 ``nonce`` 缓存一份，供登录页在 postMessage 丢失时轮询兜底。
+
         :param userinfo: OIDC 用户信息
         :param sub: OIDC subject
+        :param nonce: 登录页生成的一次性标识
         :return: 回调 HTML
         """
+        def finish(
+            success: bool,
+            error: Optional[str] = None,
+            message: Optional[str] = None,
+            data: Optional[dict] = None,
+        ) -> HTMLResponse:
+            """记录登录结果并渲染回调 HTML。"""
+            self._store_login_result(
+                nonce,
+                {
+                    "success": success,
+                    "error": error,
+                    "message": message,
+                    "data": data or {},
+                },
+            )
+            return self._callback_html(success, error, message, data=data)
+
         issuer = self._config.get("issuer") or ""
         binding = self.get_data(self._sub_key(issuer, sub))
         user = (
-            User.get(db=None, rid=(binding or {}).get("user_id")) if binding else None
+            self._get_user_by_id((binding or {}).get("user_id")) if binding else None
         )
         if not user and self._config.get("allow_auto_bind_by_username"):
             user = self._auto_bind_by_username(userinfo=userinfo, sub=sub)
         if not user:
-            return self._callback_html(
+            return finish(
                 False, "oidc_unbound", "该 OIDC 账号尚未绑定 MoviePilot 用户"
             )
         if not user.is_active:
-            return self._callback_html(False, "user_inactive", "用户已被禁用")
+            return finish(False, "user_inactive", "用户已被禁用")
         ticket = create_plugin_auth_ticket(
             user_id=user.id,
             provider_id=f"{self._PLUGIN_ID}:oidc",
             metadata={"sub": sub, "issuer": issuer},
         )
-        return self._callback_html(True, data={"ticket": ticket})
+        return finish(True, data={"ticket": ticket, "nonce": nonce})
 
     def _handle_bind_callback(
         self, state_data: dict, userinfo: dict, sub: str
@@ -609,7 +684,7 @@ class OidcAuth(_PluginBase):
         :return: 回调 HTML
         """
         user_id = state_data.get("user_id")
-        user = User.get(db=None, rid=user_id) if user_id else None
+        user = self._get_user_by_id(user_id)
         if not user or not user.is_active:
             return self._callback_html(
                 False,
@@ -640,7 +715,7 @@ class OidcAuth(_PluginBase):
             True, data={"bound": True}, event_type="oidcauth_bind_callback"
         )
 
-    def _auto_bind_by_username(self, userinfo: dict, sub: str) -> Optional[User]:
+    def _auto_bind_by_username(self, userinfo: dict, sub: str) -> Optional[Any]:
         """
         按用户名 claim 自动绑定已有用户。
 
@@ -654,7 +729,7 @@ class OidcAuth(_PluginBase):
         ).strip()
         if not username:
             return None
-        user = User.get_by_name(db=None, name=username)
+        user = self._get_user_by_name(username)
         if not user or not user.is_active or self._get_user_binding(user.id):
             return None
         binding = self._binding_payload(user_id=user.id, userinfo=userinfo, sub=sub)
@@ -662,6 +737,37 @@ class OidcAuth(_PluginBase):
         self.save_data(self._user_key(user.id), binding)
         self.save_data(self._sub_key(issuer, sub), binding)
         return user
+
+    @staticmethod
+    def _get_user_by_id(user_id: Optional[int]) -> Optional[Any]:
+        """
+        通过宿主 V2/V3 兼容数据访问层按 ID 查询用户。
+
+        V3 的宿主 Model 查询要求调用方显式传入 Session，插件无法拿到请求会话，
+        因此统一走 V2/V3 均保留的 ``UserOper``；V2 宿主没有同步 ``get_by_id``，
+        只在该兼容分支遍历本地用户。
+
+        :param user_id: 本地用户 ID
+        :return: 用户对象；不存在时返回 None
+        """
+        if not user_id:
+            return None
+        user_oper = UserOper()
+        get_by_id = getattr(user_oper, "get_by_id", None)
+        if callable(get_by_id):
+            # 统一转 int：PostgreSQL 下 Integer 列与字符串比较会抛 DataError
+            return get_by_id(int(user_id))
+        return next((user for user in user_oper.list() if user.id == int(user_id)), None)
+
+    @staticmethod
+    def _get_user_by_name(username: str) -> Optional[Any]:
+        """
+        通过 V2/V3 均保留的 UserOper 接口按用户名查询用户。
+
+        :param username: 本地用户名
+        :return: 用户对象；不存在时返回 None
+        """
+        return UserOper().get_by_name(username)
 
     def _binding_payload(self, user_id: int, userinfo: dict, sub: str) -> dict:
         """
@@ -683,12 +789,15 @@ class OidcAuth(_PluginBase):
             "updated_at": int(time.time()),
         }
 
-    def _create_state(self, action: str, user_id: Optional[int] = None) -> str:
+    def _create_state(
+        self, action: str, user_id: Optional[int] = None, nonce: str = ""
+    ) -> str:
         """
         创建并缓存 OIDC state。
 
         :param action: login 或 bind
         :param user_id: 绑定用户 ID
+        :param nonce: 登录页生成的一次性标识，仅登录回调使用
         :return: state 字符串
         """
         state = secrets.token_urlsafe(32)
@@ -697,6 +806,7 @@ class OidcAuth(_PluginBase):
             self._states[state] = {
                 "action": action,
                 "user_id": user_id,
+                "nonce": nonce,
                 "created_at": time.time(),
             }
         return state
@@ -729,6 +839,53 @@ class OidcAuth(_PluginBase):
         ]
         for key in expired:
             self._states.pop(key, None)
+
+    def _store_login_result(self, nonce: str, payload: dict) -> None:
+        """
+        按前端 nonce 缓存登录回调结果，供登录页轮询兜底。
+
+        :param nonce: 登录页生成的一次性标识；为空表示前端不支持轮询，不缓存
+        :param payload: 回调结果（success/error/message/data）
+        """
+        if not nonce:
+            return
+        with self._state_lock:
+            self._cleanup_login_results()
+            self._login_results[str(nonce)] = {
+                **payload,
+                "created_at": time.time(),
+            }
+
+    def _cleanup_login_results(self) -> None:
+        """
+        清理过期的登录结果，避免内存累积。
+        """
+        now = time.time()
+        expired = [
+            key
+            for key, value in self._login_results.items()
+            if now - float(value.get("created_at") or 0) > self._STATE_TTL_SECONDS
+        ]
+        for key in expired:
+            self._login_results.pop(key, None)
+
+    def login_result(self, nonce: str = "") -> schemas.Response:
+        """
+        查询指定 nonce 的 OIDC 登录回调结果。
+
+        登录页在 postMessage 丢失时按 nonce 轮询本接口拿票据，避免弹窗关闭后
+        无法完成登录（IdP 的 COOP 等策略会切断 window.opener）。
+
+        :param nonce: 登录页生成的一次性标识
+        :return: ``status=pending`` 表示回调尚未完成；``status=done`` 时附带结果
+        """
+        with self._state_lock:
+            self._cleanup_login_results()
+            result = dict(self._login_results.get(str(nonce)) or {})
+        if not result:
+            return schemas.Response(success=True, data={"status": "pending"})
+        result.pop("created_at", None)
+        return schemas.Response(success=True, data={"status": "done", **result})
 
     def _callback_url(self, request: Request) -> str:
         """
@@ -808,7 +965,11 @@ class OidcAuth(_PluginBase):
         event_type: str = "oidcauth_callback",
     ) -> HTMLResponse:
         """
-        构造回调 HTML，通过 postMessage 通知插件联邦页面。
+        构造回调 HTML，通过 postMessage / 广播 / localStorage 多通道通知插件联邦页面。
+
+        IdP 可能通过 COOP 等策略切断 ``window.opener``，因此同时写入
+        BroadcastChannel 与 localStorage，并由登录页轮询 ``/login-result`` 兜底；
+        弹窗无论投递是否成功都会自动关闭，避免用户停留在空白页。
 
         :param success: 是否成功
         :param error: 错误码
@@ -844,11 +1005,33 @@ class OidcAuth(_PluginBase):
 <script>
 (function() {{
   var payload = {payload_json};
-  if (window.opener && !window.opener.closed) {{
-    window.opener.postMessage(payload, window.location.origin);
-    setTimeout(function() {{ window.close(); }}, 200);
+  var msg = document.getElementById('msg');
+  var delivered = false;
+  try {{
+    if (window.opener && !window.opener.closed) {{
+      window.opener.postMessage(payload, window.location.origin);
+      delivered = true;
+    }}
+  }} catch (err) {{}}
+  try {{
+    if (typeof BroadcastChannel === 'function') {{
+      var channel = new BroadcastChannel('moviepilot-oidcauth');
+      channel.postMessage(payload);
+      channel.close();
+    }}
+  }} catch (err) {{}}
+  try {{
+    window.localStorage.setItem('moviepilot-oidcauth:last-payload', JSON.stringify(payload));
+  }} catch (err) {{}}
+  if (msg) {{
+    msg.innerText = payload.success
+      ? '认证完成，正在返回 MoviePilot…'
+      : (payload.message || '认证失败，请返回 MoviePilot 重试');
+  }}
+  if (window.opener && delivered) {{
+    setTimeout(function() {{ try {{ window.close(); }} catch (err) {{}} }}, 300);
   }} else {{
-    document.getElementById('msg').innerText = payload.success ? '认证成功，请关闭此窗口' : (payload.message || '认证失败');
+    setTimeout(function() {{ try {{ window.close(); }} catch (err) {{}} }}, 800);
   }}
 }})();
 </script>

@@ -47,7 +47,12 @@ if str(_BACKEND_PATH) not in sys.path:
     sys.path.insert(0, str(_BACKEND_PATH))
 
 _bootstrap = import_module("app.testing.bootstrap")
-block_real_network = import_module("app.testing.network_guard").block_real_network
+try:
+    _network_guard = import_module("app.testing.network_guard")
+except ModuleNotFoundError:
+    # 本地后端把网络守卫放在 app.testing.network；两者都导出 block_real_network
+    _network_guard = import_module("app.testing.network")
+block_real_network = _network_guard.block_real_network
 
 
 def isolate_config_dir() -> str:
